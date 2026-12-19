@@ -455,6 +455,28 @@ def _download_file(url, dest_path, session=None):
     return False
 
 
+def _apply_photo_date(path, created_ms, current_mtime=None):
+    """Set a file's mtime to the photo's iCloud date.
+
+    Photos without EXIF date (screenshots, WhatsApp images) otherwise show
+    the download day in Synology Photos and Immich (#91). Skipped when
+    `current_mtime` already matches, so existing files cost no write.
+    """
+    if not created_ms:
+        return False
+    ts = created_ms / 1000.0
+    if current_mtime is not None and abs(current_mtime - ts) < 1:
+        return False
+    try:
+        os.utime(path, (ts, ts))
+        return True
+    except OSError as e:
+        # Existing files are retried on every sync — don't warn each time
+        log = LOGGER.debug if current_mtime is not None else LOGGER.warning
+        log("Could not set file date for %s: %s", path, e)
+        return False
+
+
 def _writable(path):
     """Return True if the current user can create files under `path`.
 
@@ -633,6 +655,9 @@ class SyncProgress:
         self.finished_at = 0
         self.error = ""
         self.warnings = []
+        # Existing files whose date was corrected — tells the Immich scan
+        # trigger that a run changed something even without downloads
+        self.files_changed = 0
         self._last_save_ts = 0.0
 
     def to_dict(self):
@@ -895,6 +920,10 @@ def _run_sync_locked(account_id):
         return progress
 
     sync_config = config_manager.get_sync_config(account_id)
+    if config_manager.get_immich_settings(account_id)["mode"] == "upload":
+        # Immich gets the originals: it shows HEIC itself, and only
+        # byte-identical files are recognised as duplicates
+        sync_config["formats"] = "original"
     raw_target = sync_config.get("target_dir", config_manager.DEFAULT_TARGET_DIR)
     target_dir = _resolve_target_dir(raw_target, account_id)
 
@@ -970,7 +999,9 @@ def _run_sync_locked(account_id):
         # Probe CloudKit once up front. Later calls (album counts, zone
         # detection) swallow errors, so a rejected web session would
         # otherwise end as a "complete" sync with nothing synced (#87).
-        photos_svc._private_zones()
+        # The service outlives a sync in the scheduler, so this must not be
+        # a cached value.
+        photos_svc.refresh_primary_zone()
     except Exception as e:
         from pyicloud_ipd.exceptions import (
             PyiCloudADPProtectionException,
@@ -1025,7 +1056,8 @@ def _run_sync_locked(account_id):
         # Build a plan with photo counts upfront so total_photos is a
         # stable denominator for the progress bar (no mid-run growth).
         plan = []  # (album_name, folder_key, subfolder, photo_count, latest_date)
-        if sync_config.get("photostream", {}).get("enabled", True):
+        # The "All Photos" tick in the Albums tab (see _migrate_sources)
+        if sync_config["albums"]["selected"].get("All Photos", True):
             try:
                 ps_album = photos_svc.full_library
                 ps_count = ps_album.photo_count if ps_album else 0
@@ -1043,60 +1075,59 @@ def _run_sync_locked(account_id):
                 ps_count = 0
             plan.append(("All Photos", "photostream", "", ps_count, 0))
 
-        if sync_config.get("albums", {}).get("enabled", True):
-            selected = sync_config.get("albums", {}).get("selected", {})
-            # Must run before _album_meta, which deselects unknown names.
-            migrate_album_keys(account_id, photos_svc.legacy_album_keys, selected)
-            enabled_albums = [
-                name for name, en in selected.items()
-                if en and name != "All Photos"
-            ]
+        selected = sync_config["albums"]["selected"]
+        # Must run before _album_meta, which deselects unknown names.
+        migrate_album_keys(account_id, photos_svc.legacy_album_keys, selected)
+        enabled_albums = [
+            name for name, en in selected.items()
+            if en and name != "All Photos"
+        ]
 
-            def _album_meta(name):
-                try:
-                    alb = photos_svc.albums.get(name)
-                    if not alb:
-                        LOGGER.warning(
-                            "Album %r not found in iCloud — it may have been "
-                            "renamed, deleted, or contains special characters "
-                            "that changed during encoding. "
-                            "Auto-removing from sync list.", name)
-                        _remove_album_from_cache(account_id, name)
-                        config_manager.set_album_sync(account_id, name, False)
-                        return (0, 0)
-                    if alb.album_type == "folder":
-                        return (0, 0)
-                    # CloudKit rejects resultsLimit<=2, photos() doubles
-                    # internally (asset+master pairing), so limit=2.
-                    first = alb.photos(limit=2, offset=0, direction="DESCENDING")
-                    latest = first[0].created if first else 0
-                    return (alb.photo_count or 0, latest)
-                except Exception as e:
-                    if _is_permanent_api_error(e):
-                        LOGGER.warning("Album %s: %s (skipping)", name, e)
-                    else:
-                        LOGGER.exception("Failed to get meta for album %s", name)
-                    return (0, 0)
-
-            album_metas = [(name,) + _album_meta(name) for name in enabled_albums]
-            album_metas.sort(key=lambda t: t[2], reverse=True)
-            for name, count, latest in album_metas:
+        def _album_meta(name):
+            try:
                 alb = photos_svc.albums.get(name)
-                if alb is None:
-                    continue  # already reported and deselected by _album_meta
-                # Folders are containers without their own record type —
-                # querying their photos sends "recordType": null which Apple
-                # rejects with BAD_REQUEST (see #63). Their sub-albums are
-                # synced as separate entries, so skipping loses nothing.
-                if alb is not None and alb.album_type == "folder":
-                    continue
-                if alb and alb.parent_folder:
-                    parts = [_sanitize_path_component(p) for p in alb.parent_folder.split("/")]
-                    parts.append(_sanitize_path_component(alb.name))
-                    sub = os.path.join(*parts)
+                if not alb:
+                    LOGGER.warning(
+                        "Album %r not found in iCloud — it may have been "
+                        "renamed, deleted, or contains special characters "
+                        "that changed during encoding. "
+                        "Auto-removing from sync list.", name)
+                    _remove_album_from_cache(account_id, name)
+                    config_manager.set_album_sync(account_id, name, False)
+                    return (0, 0)
+                if alb.album_type == "folder":
+                    return (0, 0)
+                # CloudKit rejects resultsLimit<=2, photos() doubles
+                # internally (asset+master pairing), so limit=2.
+                first = alb.photos(limit=2, offset=0, direction="DESCENDING")
+                latest = first[0].created if first else 0
+                return (alb.photo_count or 0, latest)
+            except Exception as e:
+                if _is_permanent_api_error(e):
+                    LOGGER.warning("Album %s: %s (skipping)", name, e)
                 else:
-                    sub = _sanitize_path_component(alb.name)
-                plan.append((name, "albums", sub, count, latest))
+                    LOGGER.exception("Failed to get meta for album %s", name)
+                return (0, 0)
+
+        album_metas = [(name,) + _album_meta(name) for name in enabled_albums]
+        album_metas.sort(key=lambda t: t[2], reverse=True)
+        for name, count, latest in album_metas:
+            alb = photos_svc.albums.get(name)
+            if alb is None:
+                continue  # already reported and deselected by _album_meta
+            # Folders are containers without their own record type —
+            # querying their photos sends "recordType": null which Apple
+            # rejects with BAD_REQUEST (see #63). Their sub-albums are
+            # synced as separate entries, so skipping loses nothing.
+            if alb is not None and alb.album_type == "folder":
+                continue
+            if alb and alb.parent_folder:
+                parts = [_sanitize_path_component(p) for p in alb.parent_folder.split("/")]
+                parts.append(_sanitize_path_component(alb.name))
+                sub = os.path.join(*parts)
+            else:
+                sub = _sanitize_path_component(alb.name)
+            plan.append((name, "albums", sub, count, latest))
 
         if photos_svc.has_shared_library:
             sl_selected = sync_config.get("shared_library", {}).get("selected", {})
@@ -1157,18 +1188,38 @@ def _run_sync_locked(account_id):
         progress.save()
 
         heic_convert_failures = []
+        uploader = None
+        if config_manager.get_immich_settings(account_id)["mode"] == "upload":
+            try:
+                uploader = _ImmichUploader(
+                    account_id, config_manager.get_immich_settings(account_id), progress, target_dir)
+            except Exception as e:
+                LOGGER.warning("Immich: upload not possible: %s", e)
+                progress.warnings = progress.warnings or []
+                progress.warnings.append("Immich upload not possible: %s" % e)
         for album_name, folder_key, subfolder, _count, _latest in plan:
             if should_stop(account_id):
                 break
+            album_meta = {} if uploader else None
+            # Without a local copy, "already synced" comes from the database.
+            # Re-read per album: earlier albums of this run deleted files.
+            immich_done = (sync_manifest.immich_done(account_id)
+                           if uploader and not uploader.keep_local else None)
             failures = _sync_album(
                 account_id, photos_svc, album_name,
                 target_dir, sync_config, progress,
                 folder_key=folder_key,
                 subfolder=subfolder,
-                client=client
+                client=client,
+                meta=album_meta,
+                immich_done=immich_done
             )
             if failures:
                 heic_convert_failures.extend(failures)
+            if uploader:
+                uploader.album(album_name, folder_key, album_meta)
+        if uploader:
+            uploader.finish()
 
         if should_stop(account_id):
             progress.status = "stopped"
@@ -1188,6 +1239,7 @@ def _run_sync_locked(account_id):
                 progress.warnings = progress.warnings or []
                 progress.warnings.append(
                     "%d HEIC->JPG conversion(s) failed" % len(heic_convert_failures))
+        _trigger_immich_scan(account_id, progress)
         progress.finished_at = int(time.time())
         progress.save()
 
@@ -1205,8 +1257,284 @@ def _run_sync_locked(account_id):
     return progress
 
 
-def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, progress, folder_key, subfolder, client=None):
-    """Sync a single album."""
+class _ImmichUploader:
+    """Uploads the files an album pass left in the target folder to Immich.
+
+    Works from the manifest, not from what was downloaded in this run: a
+    file whose upload failed or was interrupted is simply picked up again
+    next time, and files synced before the upload mode was switched on go
+    up on the first run. The local copy is kept (2.0 beta).
+    """
+
+    # Errors that concern the server or key, not a single file
+    _FATAL = ("connection", "auth", "permission")
+
+    def __init__(self, account_id, settings, progress, target_dir):
+        import immich_client
+        self.ic = immich_client
+        key = config_manager.decrypt_secret(immich_client.SECRET_LABEL, settings["api_key_enc"])
+        self.client = immich_client.ImmichClient(settings["url"], key)
+        self.account_id = account_id
+        self.progress = progress
+        self.albums = settings.get("sync_albums", True)
+        self.favorites = settings.get("sync_favorites", True)
+        self.locations = settings.get("sync_location", True)
+        self.keep_local = settings.get("keep_local_copy", True)
+        self.target_dir = target_dir
+        self.uploaded = self.duplicates = self.failed = 0
+        self.favorited = self.located = self.deleted = 0
+        self.broken = None
+
+    def album(self, album_name, folder_key, meta=None):
+        """meta: {record_id: (is_favorite, (lat, lon) or None)} of this pass."""
+        if self.broken or should_stop(self.account_id):
+            return
+        try:
+            self._upload_pending(album_name)
+            self._extras(meta or {})
+            if self.albums and folder_key in ("albums", "shared_library_albums"):
+                self._album_membership(album_name)
+            self._cleanup_local(album_name)
+        except self.ic.ImmichError as e:
+            if e.kind in self._FATAL:
+                self.broken = str(e)
+                LOGGER.warning("Immich: upload stopped for this run: %s", e)
+            else:
+                LOGGER.warning("Immich: album %r: %s", album_name, e)
+
+    def _fail(self, row, error, sha1=None):
+        self.failed += 1
+        sync_manifest.immich_mark(self.account_id, row["record_id"], "error", sha1=sha1, error=error)
+        LOGGER.warning("Immich: %s not uploaded: %s", row["local_path"], error)
+
+    def _upload_pending(self, album_name):
+        rows = sync_manifest.immich_pending(self.account_id, album_name)
+        if not rows:
+            return
+        LOGGER.info("Immich: uploading %d file(s) of %r", len(rows), album_name)
+        self.progress.current_album = "%s → Immich" % album_name
+        self.progress.save()
+        for i in range(0, len(rows), 100):
+            batch = []
+            for row in rows[i:i + 100]:
+                try:
+                    if os.path.getsize(row["local_path"]) == 0:
+                        raise OSError("empty file")
+                    batch.append((row, self.ic.sha1_file(row["local_path"])))
+                except OSError as e:
+                    self._fail(row, "local file: %s" % e)
+            if not batch:
+                continue
+            checks = self.client.bulk_upload_check([(r["record_id"], sha) for r, sha in batch])
+            for row, sha in batch:
+                if should_stop(self.account_id):
+                    return
+                self._upload_one(row, sha, checks.get(row["record_id"]))
+
+    def _upload_one(self, row, sha, check):
+        record_id = row["record_id"]
+        action, asset_id, _reason = check or ("accept", None, None)
+        if action == "reject" and asset_id:
+            # Already in Immich (same bytes) — just remember where
+            sync_manifest.immich_mark(self.account_id, record_id, "duplicate", sha1=sha,
+                                      asset_id=asset_id, icloud_checksum=row["checksum"])
+            self.duplicates += 1
+            return
+        live_id = None
+        if not record_id.endswith(sync_manifest.LIVE_SUFFIX):
+            video = record_id + sync_manifest.LIVE_SUFFIX
+            live_id = sync_manifest.immich_asset_ids(self.account_id, [video]).get(video)
+        try:
+            asset_id, status = self.client.upload(
+                row["local_path"], row["filename"], row["created"], sha, live_video_id=live_id)
+        except self.ic.ImmichError as e:
+            if e.kind in self._FATAL:
+                raise
+            self._fail(row, str(e), sha)
+            return
+        except OSError as e:
+            self._fail(row, "local file: %s" % e, sha)
+            return
+        if status == "duplicate":
+            self.duplicates += 1
+        else:
+            self.uploaded += 1
+        sync_manifest.immich_mark(self.account_id, record_id,
+                                  "duplicate" if status == "duplicate" else "uploaded",
+                                  sha1=sha, asset_id=asset_id, icloud_checksum=row["checksum"])
+
+    def _extras(self, meta):
+        """Favorite and location from iCloud, each applied once per photo.
+
+        A favorite is only ever set (unfavoring in Immich sticks). A
+        location is only filled in where Immich has none after reading the
+        file's metadata; until Immich has read it, the photo is retried
+        next run.
+        """
+        if not meta or not (self.favorites or self.locations):
+            return
+        todo = sync_manifest.immich_extras_todo(self.account_id, list(meta))
+        if self.favorites:
+            fav = [(r, a) for r, (a, done, _) in todo.items() if not done and meta[r][0]]
+            for i in range(0, len(fav), 500):
+                chunk = fav[i:i + 500]
+                self.client.set_favorite([a for _, a in chunk])
+                sync_manifest.immich_mark_flag(self.account_id, [r for r, _ in chunk], "favorite_synced")
+                self.favorited += len(chunk)
+        if self.locations:
+            checked = []
+            for r, (a, _, done) in todo.items():
+                if done or not meta[r][1] or should_stop(self.account_id):
+                    continue
+                extracted, lat, lon = self.client.asset_location(a)
+                if not extracted:
+                    continue
+                if lat is None or lon is None:
+                    self.client.set_location(a, *meta[r][1])
+                    self.located += 1
+                checked.append(r)
+            sync_manifest.immich_mark_flag(self.account_id, checked, "location_synced")
+
+    def _cleanup_local(self, album_name):
+        """Delete local files whose current version Immich has confirmed.
+
+        Only after the asset id is committed to the database, only both
+        halves of a Live Photo together, and only inside the target folder.
+        Every copy goes (hardlinks in other album folders too); the next
+        sync knows from the database that nothing needs downloading.
+        """
+        if self.keep_local:
+            return
+        candidates = sync_manifest.immich_cleanup_candidates(self.account_id, album_name)
+        root = os.path.realpath(self.target_dir)
+        suffix = sync_manifest.LIVE_SUFFIX
+        dirs = set()
+        for record_id, paths in candidates.items():
+            base = record_id[:-len(suffix)] if record_id.endswith(suffix) else record_id
+            partner = base if record_id != base else base + suffix
+            if partner not in candidates and sync_manifest.has_record(self.account_id, partner):
+                continue  # the other half of the Live Photo is not in Immich yet
+            removed = False
+            for path in paths:
+                real = os.path.realpath(path)
+                if not real.startswith(root + os.sep):
+                    LOGGER.warning("Immich: not deleting %s — outside the target folder", path)
+                    continue
+                try:
+                    os.remove(real)
+                    removed = True
+                    dirs.add(os.path.dirname(real))
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    LOGGER.warning("Immich: could not delete local copy %s: %s", path, e)
+            if removed:
+                self.deleted += 1
+        # Drop folders the deletion emptied, up to (not including) the target
+        for d in sorted(dirs, key=len, reverse=True):
+            while d != root and d.startswith(root + os.sep):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+                d = os.path.dirname(d)
+
+    def _album_membership(self, album_key):
+        """Add the album's photos to the Immich album of the same name.
+
+        Only ever adds: an existing album of that name is reused, nothing
+        is renamed, removed or deleted. The mapping is kept by id, so a
+        rename in Immich does not create a second album.
+        """
+        missing = [(r, a) for r, a in sync_manifest.immich_album_missing(self.account_id, album_key)
+                   if not r.endswith(sync_manifest.LIVE_SUFFIX)]
+        if not missing:
+            return
+        album_id = sync_manifest.immich_album_id(self.account_id, album_key)
+        for attempt in (1, 2):
+            if not album_id:
+                album_id = self.client.find_album(album_key) or self.client.create_album(album_key)
+                sync_manifest.immich_set_album_id(self.account_id, album_key, album_id)
+            try:
+                for i in range(0, len(missing), 500):
+                    chunk = missing[i:i + 500]
+                    self.client.add_to_album(album_id, [a for _, a in chunk])
+                    sync_manifest.immich_mark_in_album(self.account_id, album_key, [r for r, _ in chunk])
+                LOGGER.info("Immich: %d photo(s) added to album %r", len(missing), album_key)
+                return
+            except self.ic.ImmichError as e:
+                if e.kind == "not_found" and attempt == 1:
+                    album_id = None  # deleted in Immich — find or create it again
+                    continue
+                raise
+
+    def finish(self):
+        state = config_manager.get_immich_state(self.account_id)
+        state.update({"last_upload_at": int(time.time()), "uploaded": self.uploaded,
+                      "duplicates": self.duplicates, "failed": self.failed,
+                      "favorited": self.favorited, "located": self.located,
+                      "deleted_local": self.deleted,
+                      "upload_error": self.broken or ""})
+        try:
+            config_manager.save_immich_state(self.account_id, state)
+        except OSError:
+            LOGGER.exception("Could not save Immich state")
+        LOGGER.info("Immich: %d uploaded, %d already there, %d failed, "
+                    "%d marked favorite, %d location(s) added, %d local cop(ies) deleted",
+                    self.uploaded, self.duplicates, self.failed,
+                    self.favorited, self.located, self.deleted)
+        if self.broken or self.failed:
+            self.progress.warnings = self.progress.warnings or []
+            if self.broken:
+                self.progress.warnings.append("Immich upload stopped: %s" % self.broken)
+            else:
+                self.progress.warnings.append(
+                    "%d file(s) could not be uploaded to Immich" % self.failed)
+
+
+def _trigger_immich_scan(account_id, progress):
+    """Let Immich rescan its external library after a run that wrote files.
+
+    A failed scan is a warning, never a failed sync.
+    """
+    settings = config_manager.get_immich_settings(account_id)
+    if settings["mode"] != "scan":
+        return
+    if not (progress.synced_photos or progress.files_changed):
+        LOGGER.info("Immich: nothing changed, no library scan needed")
+        return
+    import immich_client
+    state = {"last_scan_at": int(time.time())}
+    try:
+        key = config_manager.decrypt_secret(immich_client.SECRET_LABEL, settings["api_key_enc"])
+        immich_client.ImmichClient(settings["url"], key).scan_library(settings["library_id"])
+        state["last_scan_ok"] = True
+        LOGGER.info("Immich: library scan started (%d new, %d updated files)",
+                    progress.synced_photos, progress.files_changed)
+    except Exception as e:
+        state["last_scan_ok"] = False
+        state["last_scan_error"] = str(e)
+        LOGGER.warning("Immich: library scan failed: %s", e)
+        progress.warnings = progress.warnings or []
+        progress.warnings.append("Immich library scan failed: %s" % e)
+    try:
+        config_manager.save_immich_state(account_id, state)
+    except OSError:
+        LOGGER.exception("Could not save Immich state")
+
+
+def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, progress, folder_key, subfolder, client=None, meta=None, immich_done=None):
+    """Sync a single album.
+
+    meta: if a dict, filled with {record_id: (is_favorite, location)} of
+    every photo seen, for the Immich upload.
+    immich_done: {record_id: iCloud checksum} of photos already in Immich
+    when the local copy is deleted after upload — they need no download.
+    """
+
+    def _in_immich(record_id, checksum):
+        return (immich_done is not None and bool(checksum)
+                and immich_done.get(record_id) == checksum)
     heic_convert_failures = []
     progress.current_album = album_name
     progress.save()
@@ -1302,8 +1630,23 @@ def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, pro
             vpath = os.path.splitext(image_path)[0] + os.path.splitext(vid.filename)[1]
             known = synced_checksums.get(vid.manifest_id)
             ours = bool(known) and known[1] == vpath
-            if ours and os.path.exists(vpath) and known[0] == vid.checksum:
-                return  # already synced
+            if ours and known[0] == vid.checksum:
+                try:
+                    mtime = os.stat(vpath).st_mtime
+                except OSError:
+                    pass
+                else:
+                    # Same date fix as for the still image (#91)
+                    if _apply_photo_date(vpath, vid.created, mtime):
+                        progress.files_changed += 1
+                    return  # already synced
+            if _in_immich(vid.manifest_id, vid.checksum):
+                if not ours:
+                    sync_manifest.mark_synced(account_id, vid.manifest_id, album_name,
+                                              os.path.basename(vpath), vpath,
+                                              checksum=vid.checksum, size=vid.size,
+                                              created=vid.created)
+                return
             with synced_lock:
                 # Never clobber a file we don't own (a reservation made by
                 # the still's conflict resolution counts as ours).
@@ -1339,19 +1682,34 @@ def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, pro
                 LOGGER.debug("Skipped (pagination duplicate): %s in %s", photo.filename, album_name)
                 continue
             seen_record_ids.add(photo.id)
+            if meta is not None:
+                meta[photo.manifest_id] = (photo.is_favorite, photo.location)
 
             redownload_path = None
             if photo.id in synced_checksums:
                 existing_checksum, existing_path = synced_checksums[photo.id]
                 if existing_checksum and photo.checksum and existing_checksum == photo.checksum:
                     _t_ex = time.time()
-                    _exists = os.path.exists(existing_path)
+                    try:
+                        _mtime = os.stat(existing_path).st_mtime
+                        _exists = True
+                    except OSError:
+                        _exists = False
                     perf["exists_time"] += time.time() - _t_ex
                     perf["exists_calls"] += 1
                     if _exists:
                         LOGGER.debug("Skipped (dedup): %s in %s", photo.filename, album_name)
+                        # Files synced before #91 still carry the download
+                        # day as their date
+                        if _apply_photo_date(existing_path, photo.created, _mtime):
+                            progress.files_changed += 1
                         # Don't increment skipped_photos — these are already
                         # counted in the manifest pre-seed at sync start.
+                        progress.save_throttled()
+                        _queue_live(photo, existing_path)
+                        continue
+                    elif _in_immich(photo.id, photo.checksum):
+                        # Local copy deleted after the upload — nothing to do
                         progress.save_throttled()
                         _queue_live(photo, existing_path)
                         continue
@@ -1405,6 +1763,16 @@ def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, pro
                     dest_dir = os.path.join(dest_dir, fmt_folder)
 
                 dest_path = os.path.join(dest_dir, filename)
+
+                if _in_immich(photo.id, photo.checksum):
+                    # In Immich through another album and deleted locally:
+                    # a manifest row is all this album needs to get the
+                    # photo into its Immich album — no download
+                    sync_manifest.mark_synced(
+                        account_id, photo.manifest_id, album_name, filename, dest_path,
+                        checksum=photo.checksum, size=photo.size, created=photo.created)
+                    _queue_live(photo, dest_path)
+                    continue
 
                 extra_exts = ((".jpg",) if converts else ()) +                     ((".MOV",) if live_enabled and photo.is_live else ())
                 with synced_lock:
@@ -1519,13 +1887,16 @@ def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, pro
             except Exception as e:
                 if _is_connection_error(e):
                     return (photo, fname, fpath, False, True, False, False)
+                LOGGER.warning("Download of %s failed: %s", fname, e)
                 return (photo, fname, fpath, False, False, False, False)
             if not ok:
                 return (photo, fname, fpath, False, False, False, False)
+            _apply_photo_date(fpath, photo.created)
             if formats in ("jpg_only", "both") and heic_converter.is_heic(fname):
                 if heic_converter.can_convert():
                     jpg_path = heic_converter.convert_to_jpg(fpath, quality=jpg_quality)
                     if jpg_path:
+                        _apply_photo_date(jpg_path, photo.created)
                         if formats == "jpg_only":
                             try:
                                 os.remove(fpath)
@@ -1697,6 +2068,7 @@ def _sync_album(account_id, photos_svc, album_name, target_dir, sync_config, pro
                             refresh_retry_tasks.append((photo, url, fpath, fname))
                             refreshed += 1
                         else:
+                            LOGGER.warning("No fresh download URL for %s — skipped this run", fname)
                             with progress_lock:
                                 progress.failed_photos += 1
                     if refreshed:

@@ -168,10 +168,14 @@ def get_account(account_id):
     return None
 
 
-def add_account(apple_id):
+def new_account_id():
+    return str(uuid.uuid4())[:8]
+
+
+def add_account(apple_id, account_id=None):
+    account_id = account_id or new_account_id()
     with _locked(CONFIG_FILE + ".lock"):
         config = load_config()
-        account_id = str(uuid.uuid4())[:8]
         account = {
             "id": account_id,
             "apple_id": apple_id,
@@ -340,6 +344,42 @@ def clear_pending_password(account_id):
         pass
 
 
+# --- Persistent secrets in config.json (e.g. SMTP password) ---
+# Same scheme as the pending password, keyed by a label instead of an
+# account id. Not a vault: anyone with root and the machine id can decrypt,
+# but config.json alone (backups, copies) does not reveal the secret.
+
+def encrypt_secret(label, plaintext):
+    import base64
+    salt = os.urandom(_SALT_LEN)
+    enc_key, hmac_key = _derive_keys("secret:" + label, salt)
+    ciphertext = _keystream_encrypt(plaintext.encode("utf-8"), enc_key)
+    mac = hmac.new(hmac_key, salt + ciphertext, "sha256").digest()
+    return base64.b64encode(salt + mac + ciphertext).decode("ascii")
+
+
+def decrypt_secret(label, token):
+    """Inverse of encrypt_secret; None if missing, corrupt or foreign."""
+    import base64
+    try:
+        blob = base64.b64decode(token or "")
+    except (ValueError, TypeError):
+        return None
+    if len(blob) < _SALT_LEN + _HMAC_LEN + 1:
+        return None
+    salt = blob[:_SALT_LEN]
+    stored_mac = blob[_SALT_LEN:_SALT_LEN + _HMAC_LEN]
+    ciphertext = blob[_SALT_LEN + _HMAC_LEN:]
+    enc_key, hmac_key = _derive_keys("secret:" + label, salt)
+    expected_mac = hmac.new(hmac_key, salt + ciphertext, "sha256").digest()
+    if not hmac.compare_digest(stored_mac, expected_mac):
+        return None
+    try:
+        return _keystream_encrypt(ciphertext, enc_key).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 # --- Per-account sync configuration ---
 
 def _sync_config_path(account_id):
@@ -384,9 +424,71 @@ def get_sync_config(account_id):
                 defaults[k].update(v)
             else:
                 defaults[k] = v
-        return defaults
     except (FileNotFoundError, json.JSONDecodeError):
-        return defaults
+        pass
+    return _migrate_sources(defaults)
+
+
+def _migrate_sources(config):
+    """Albums-tab ticks are the only "what to sync" switches since 1.10.
+
+    Before, "All Photos" of the own library was ticked in the Albums tab but
+    only photostream.enabled (Settings) counted, and albums.enabled switched
+    all ticked albums off. Fold both into the ticks once; derived from the
+    old fields only, so it is stable until the next save persists it.
+    """
+    if config.get("sources_version", 1) >= 2:
+        return config
+    albums = config.setdefault("albums", {})
+    selected = albums.setdefault("selected", {})
+    if not albums.get("enabled", True):
+        for name in selected:
+            selected[name] = False
+    selected["All Photos"] = bool(config.get("photostream", {}).get("enabled", True))
+    albums["enabled"] = True
+    config["sources_version"] = 2
+    return config
+
+
+IMMICH_MODES = ("off", "scan", "upload")
+
+
+def get_immich_settings(account_id):
+    """Immich settings of an account. Kept out of sync_config.json, which
+    the settings tab rewrites as a whole and returns to the browser."""
+    settings = {"mode": "off", "url": "", "api_key_enc": "",
+                "library_id": "", "library_name": "",
+                # upload mode: what to carry over besides the file
+                "sync_albums": True, "sync_favorites": True, "sync_location": True,
+                # off: delete the file in the target folder once Immich has it
+                "keep_local_copy": True}
+    try:
+        with open(os.path.join(get_account_dir(account_id), "immich.json"), "r") as f:
+            saved = json.load(f)
+        settings.update({k: v for k, v in saved.items() if k in settings})
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    if settings["mode"] not in IMMICH_MODES:
+        settings["mode"] = "off"
+    return settings
+
+
+def save_immich_settings(account_id, settings):
+    os.makedirs(get_account_dir(account_id), exist_ok=True)
+    atomic_write_json(os.path.join(get_account_dir(account_id), "immich.json"), settings, indent=2)
+
+
+def get_immich_state(account_id):
+    """Outcome of the last Immich action after a sync (written by the engine)."""
+    try:
+        with open(os.path.join(get_account_dir(account_id), "immich_state.json"), "r") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_immich_state(account_id, state):
+    atomic_write_json(os.path.join(get_account_dir(account_id), "immich_state.json"), state)
 
 
 def save_sync_config(account_id, config):

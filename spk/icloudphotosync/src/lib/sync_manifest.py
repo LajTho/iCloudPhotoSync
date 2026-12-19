@@ -34,7 +34,34 @@ CREATE TABLE IF NOT EXISTS synced_photos (
 CREATE INDEX IF NOT EXISTS idx_album ON synced_photos (album);
 CREATE INDEX IF NOT EXISTS idx_checksum ON synced_photos (checksum);
 CREATE INDEX IF NOT EXISTS idx_local_path ON synced_photos (local_path);
+-- Immich upload state: one row per iCloud record, independent of albums
+-- and of the local file (kept when the sync manifest is reset, since it
+-- describes what exists on the Immich server).
+CREATE TABLE IF NOT EXISTS immich_assets (
+    record_id        TEXT PRIMARY KEY,
+    sha1             TEXT,
+    immich_asset_id  TEXT,
+    status           TEXT NOT NULL,
+    attempts         INTEGER DEFAULT 0,
+    last_error       TEXT,
+    updated_at       INTEGER NOT NULL,
+    favorite_synced  INTEGER DEFAULT 0,
+    location_synced  INTEGER DEFAULT 0,
+    icloud_checksum  TEXT
+);
+CREATE TABLE IF NOT EXISTS immich_albums (
+    album_key        TEXT PRIMARY KEY,
+    immich_album_id  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS immich_album_assets (
+    album_key  TEXT NOT NULL,
+    record_id  TEXT NOT NULL,
+    PRIMARY KEY (album_key, record_id)
+);
 """
+
+IMMICH_DONE = ("uploaded", "duplicate")
+IMMICH_MAX_ATTEMPTS = 5
 
 
 def _db_path(account_id):
@@ -52,7 +79,23 @@ def _connect(account_id):
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(_CREATE_SQL)
+    _add_columns(conn)
     return conn
+
+
+def _add_columns(conn):
+    """Columns added after a table was first created (beta databases)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(immich_assets)")}
+    for col in ("favorite_synced", "location_synced"):
+        if col not in cols:
+            conn.execute("ALTER TABLE immich_assets ADD COLUMN %s INTEGER DEFAULT 0" % col)
+    if "icloud_checksum" not in cols:
+        conn.execute("ALTER TABLE immich_assets ADD COLUMN icloud_checksum TEXT")
+        # Beta uploads came from exactly these manifest rows
+        conn.execute(
+            "UPDATE immich_assets SET icloud_checksum = (SELECT s.checksum FROM synced_photos s "
+            "WHERE s.record_id = immich_assets.record_id AND s.checksum IS NOT NULL LIMIT 1)")
+    conn.commit()
 
 
 def is_synced(account_id, record_id, album, checksum=None):
@@ -241,3 +284,238 @@ def clear_all(account_id):
         conn.commit()
     finally:
         conn.close()
+
+
+# --- Immich upload state ---
+
+def immich_pending(account_id, album):
+    """Rows of an album whose file is not (yet) in Immich.
+
+    Live Photo videos ("<id>#live") come first so the still image can be
+    linked to an already uploaded video.
+    """
+    conn = _connect(account_id)
+    try:
+        rows = conn.execute(
+            "SELECT s.record_id, s.filename, s.local_path, s.created, s.checksum "
+            "FROM synced_photos s LEFT JOIN immich_assets i ON i.record_id = s.record_id "
+            "WHERE s.album = ? AND (i.record_id IS NULL OR "
+            "(i.status = 'error' AND i.attempts < ?) OR "
+            # edited in iCloud after the upload: new file, new asset
+            "(i.status IN ('uploaded', 'duplicate') AND s.checksum IS NOT NULL "
+            "AND i.icloud_checksum IS NOT NULL AND s.checksum != i.icloud_checksum)) "
+            "ORDER BY (s.record_id LIKE '%" + LIVE_SUFFIX + "') DESC, s.record_id",
+            (album, IMMICH_MAX_ATTEMPTS)
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def immich_asset_ids(account_id, record_ids):
+    """record_id -> Immich asset id for records already in Immich."""
+    if not record_ids:
+        return {}
+    conn = _connect(account_id)
+    try:
+        out = {}
+        ids = list(record_ids)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            rows = conn.execute(
+                "SELECT record_id, immich_asset_id FROM immich_assets "
+                "WHERE status IN ('uploaded', 'duplicate') AND record_id IN (%s)"
+                % ",".join("?" * len(chunk)), chunk
+            ).fetchall()
+            out.update({r["record_id"]: r["immich_asset_id"] for r in rows})
+        return out
+    finally:
+        conn.close()
+
+
+def immich_mark(account_id, record_id, status, sha1=None, asset_id=None, error=None,
+                icloud_checksum=None):
+    """Store the Immich outcome of one record; errors count attempts."""
+    conn = _connect(account_id)
+    try:
+        old = conn.execute("SELECT immich_asset_id FROM immich_assets WHERE record_id=?",
+                           (record_id,)).fetchone()
+        if old and asset_id and old["immich_asset_id"] and old["immich_asset_id"] != asset_id:
+            # The photo was re-uploaded (edited in iCloud): the new asset
+            # has to be added to its albums again
+            conn.execute("DELETE FROM immich_album_assets WHERE record_id=?", (record_id,))
+        conn.execute(
+            "INSERT INTO immich_assets (record_id, sha1, immich_asset_id, status, attempts, "
+            "last_error, updated_at, icloud_checksum) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(record_id) DO UPDATE SET "
+            "sha1 = COALESCE(excluded.sha1, sha1), "
+            "immich_asset_id = COALESCE(excluded.immich_asset_id, immich_asset_id), "
+            "icloud_checksum = COALESCE(excluded.icloud_checksum, icloud_checksum), "
+            "status = excluded.status, "
+            "attempts = CASE WHEN excluded.status = 'error' THEN attempts + 1 ELSE attempts END, "
+            "last_error = excluded.last_error, updated_at = excluded.updated_at",
+            (record_id, sha1, asset_id, status, 1 if status == "error" else 0,
+             error, int(time.time()), icloud_checksum)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def immich_album_id(account_id, album_key):
+    conn = _connect(account_id)
+    try:
+        row = conn.execute("SELECT immich_album_id FROM immich_albums WHERE album_key=?",
+                           (album_key,)).fetchone()
+        return row["immich_album_id"] if row else None
+    finally:
+        conn.close()
+
+
+def immich_set_album_id(account_id, album_key, immich_album_id):
+    conn = _connect(account_id)
+    try:
+        conn.execute("INSERT OR REPLACE INTO immich_albums (album_key, immich_album_id) VALUES (?, ?)",
+                     (album_key, immich_album_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def immich_album_missing(account_id, album_key):
+    """(record_id, asset_id) of an album's uploaded records not yet added
+    to its Immich album."""
+    conn = _connect(account_id)
+    try:
+        rows = conn.execute(
+            "SELECT s.record_id, i.immich_asset_id FROM synced_photos s "
+            "JOIN immich_assets i ON i.record_id = s.record_id "
+            "LEFT JOIN immich_album_assets a ON a.album_key = s.album AND a.record_id = s.record_id "
+            "WHERE s.album = ? AND i.status IN ('uploaded', 'duplicate') "
+            "AND i.immich_asset_id IS NOT NULL AND a.record_id IS NULL",
+            (album_key,)
+        ).fetchall()
+        return [(r["record_id"], r["immich_asset_id"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def immich_mark_in_album(account_id, album_key, record_ids):
+    conn = _connect(account_id)
+    try:
+        conn.executemany("INSERT OR IGNORE INTO immich_album_assets (album_key, record_id) VALUES (?, ?)",
+                         [(album_key, r) for r in record_ids])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def immich_failed(account_id):
+    """Records that gave up after IMMICH_MAX_ATTEMPTS."""
+    conn = _connect(account_id)
+    try:
+        rows = conn.execute(
+            "SELECT i.record_id, i.last_error, i.attempts, s.filename, s.local_path "
+            "FROM immich_assets i LEFT JOIN synced_photos s ON s.record_id = i.record_id "
+            "WHERE i.status = 'error' AND i.attempts >= ? GROUP BY i.record_id",
+            (IMMICH_MAX_ATTEMPTS,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def immich_retry_failed(account_id):
+    """Give records that exhausted their attempts a fresh start."""
+    conn = _connect(account_id)
+    try:
+        cur = conn.execute("UPDATE immich_assets SET attempts = 0 WHERE status = 'error'")
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def immich_extras_todo(account_id, record_ids):
+    """For records in Immich: {record_id: (asset_id, favorite_synced, location_synced)}"""
+    if not record_ids:
+        return {}
+    conn = _connect(account_id)
+    try:
+        out = {}
+        ids = list(record_ids)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            rows = conn.execute(
+                "SELECT record_id, immich_asset_id, favorite_synced, location_synced "
+                "FROM immich_assets WHERE status IN ('uploaded', 'duplicate') "
+                "AND immich_asset_id IS NOT NULL AND record_id IN (%s)"
+                % ",".join("?" * len(chunk)), chunk
+            ).fetchall()
+            out.update({r["record_id"]: (r["immich_asset_id"], r["favorite_synced"],
+                                         r["location_synced"]) for r in rows})
+        return out
+    finally:
+        conn.close()
+
+
+def immich_mark_flag(account_id, record_ids, flag):
+    """Set favorite_synced or location_synced for records."""
+    if flag not in ("favorite_synced", "location_synced"):
+        raise ValueError(flag)
+    conn = _connect(account_id)
+    try:
+        conn.executemany("UPDATE immich_assets SET %s = 1 WHERE record_id = ?" % flag,
+                         [(r,) for r in record_ids])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def immich_done(account_id):
+    """record_id -> iCloud checksum of every record that is in Immich.
+
+    With the local copy deleted after upload, this — not the file — tells
+    the sync that a photo needs no download.
+    """
+    conn = _connect(account_id)
+    try:
+        rows = conn.execute(
+            "SELECT record_id, icloud_checksum FROM immich_assets "
+            "WHERE status IN ('uploaded', 'duplicate') AND immich_asset_id IS NOT NULL "
+            "AND icloud_checksum IS NOT NULL").fetchall()
+        return {r["record_id"]: r["icloud_checksum"] for r in rows}
+    finally:
+        conn.close()
+
+
+def immich_cleanup_candidates(account_id, album):
+    """record_id -> [local paths] of the album's records whose current
+    version is in Immich, with every manifest path of the record (hardlinks
+    in other album folders included)."""
+    conn = _connect(account_id)
+    try:
+        done = conn.execute(
+            "SELECT DISTINCT s.record_id FROM synced_photos s "
+            "JOIN immich_assets i ON i.record_id = s.record_id "
+            "WHERE s.album = ? AND i.status IN ('uploaded', 'duplicate') "
+            "AND i.immich_asset_id IS NOT NULL AND s.checksum = i.icloud_checksum",
+            (album,)).fetchall()
+        out = {}
+        for r in done:
+            paths = conn.execute("SELECT DISTINCT local_path FROM synced_photos WHERE record_id=?",
+                                 (r["record_id"],)).fetchall()
+            out[r["record_id"]] = [p["local_path"] for p in paths if p["local_path"]]
+        return out
+    finally:
+        conn.close()
+
+
+def has_record(account_id, record_id):
+    conn = _connect(account_id)
+    try:
+        return conn.execute("SELECT 1 FROM synced_photos WHERE record_id=? LIMIT 1",
+                            (record_id,)).fetchone() is not None
+    finally:
+        conn.close()
+
